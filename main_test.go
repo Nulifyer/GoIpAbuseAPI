@@ -405,3 +405,105 @@ func TestJSONLoggerSerializesErrorsAndFormats(t *testing.T) {
 		t.Fatalf("log_format = %#v", entry["log_format"])
 	}
 }
+
+func TestCheckerFailOpenAllowsOnlyWhenNoDecisionExists(t *testing.T) {
+	cache := &fakeCache{values: map[string]string{
+		"abuseipdb:203.0.113.9": `{"data":{"abuseConfidenceScore":100,"totalReports":50}}`,
+	}}
+	outage := func(context.Context, string, string, int) (abuseResp, error) {
+		return abuseResp{}, &providerUnavailable{until: time.Now().Add(time.Minute), reason: "transport"}
+	}
+	for _, tc := range []struct {
+		name       string
+		failOpen   bool
+		target     string
+		ip         string
+		wantCode   int
+		wantSource string
+	}{
+		{"closed by default", false, "/check", "198.51.100.1", http.StatusServiceUnavailable, "api"},
+		{"open from env", true, "/check", "198.51.100.1", http.StatusOK, "fail_open"},
+		{"open from query", false, "/check?fail_open=true", "198.51.100.1", http.StatusOK, "fail_open"},
+		{"query closes env default", true, "/check?fail_open=false", "198.51.100.1", http.StatusServiceUnavailable, "api"},
+		{"cached block still applies", true, "/check", "203.0.113.9", http.StatusForbidden, "cache"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			handler := &checker{
+				threshold: 25,
+				failOpen:  tc.failOpen,
+				cacheTTL:  time.Hour,
+				cache:     cache,
+				query:     outage,
+				logger:    newLoggerWithWriter(levelInfo, logFormatJSON, &logs),
+				metrics:   newServiceMetrics(),
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://auth"+tc.target, nil)
+			req.Header.Set("X-Real-IP", tc.ip)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantCode)
+			}
+			if got := rec.Header().Get(headerAbuseSource); got != tc.wantSource {
+				t.Fatalf("source = %q, want %q", got, tc.wantSource)
+			}
+			if tc.wantSource == "fail_open" && !strings.Contains(logs.String(), "provider unavailable: transport") {
+				t.Fatalf("fail-open log lacks the provider error: %s", logs.String())
+			}
+			if _, cached := cache.values["abuseipdb:"+tc.ip]; cached && tc.ip != "203.0.113.9" {
+				t.Fatal("fail-open decision was cached")
+			}
+		})
+	}
+}
+
+func TestCheckerThresholdOverrideFromQuery(t *testing.T) {
+	cache := &fakeCache{values: map[string]string{
+		"abuseipdb:203.0.113.50": `{"data":{"abuseConfidenceScore":42,"totalReports":9}}`,
+	}}
+	for _, tc := range []struct {
+		target   string
+		wantCode int
+	}{
+		{"/check", http.StatusForbidden},
+		{"/check?threshold=75", http.StatusOK},
+		{"/check?threshold=10", http.StatusForbidden},
+		{"/check?threshold=101", http.StatusOK},
+		{"/check?threshold=bogus", http.StatusForbidden},
+		{"/check?threshold=-1", http.StatusForbidden},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			var logs bytes.Buffer
+			handler := &checker{
+				threshold: 25,
+				cacheTTL:  time.Hour,
+				cache:     cache,
+				logger:    newLoggerWithWriter(levelInfo, logFormatJSON, &logs),
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://auth"+tc.target, nil)
+			req.Header.Set("X-Real-IP", "203.0.113.50")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantCode)
+			}
+			if strings.Contains(tc.target, "bogus") || strings.Contains(tc.target, "-1") {
+				if !strings.Contains(logs.String(), "invalid_policy_override") {
+					t.Fatalf("invalid override not logged: %s", logs.String())
+				}
+			}
+		})
+	}
+}
+
+func TestPositiveSecondsDefault(t *testing.T) {
+	t.Setenv("ABUSEIPDB_TIMEOUT_SECONDS", "")
+	if got := positiveSeconds("ABUSEIPDB_TIMEOUT_SECONDS", 10*time.Second); got != 10*time.Second {
+		t.Fatalf("default = %s", got)
+	}
+	t.Setenv("ABUSEIPDB_TIMEOUT_SECONDS", " 7 ")
+	if got := positiveSeconds("ABUSEIPDB_TIMEOUT_SECONDS", 10*time.Second); got != 7*time.Second {
+		t.Fatalf("parsed = %s", got)
+	}
+}

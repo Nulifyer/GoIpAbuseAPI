@@ -22,7 +22,18 @@ type providerClient struct {
 	cache    cacheStore
 	state    providerState
 	loaded   bool
+	// queueWait bounds how long a fresh lookup waits behind the lookup in flight.
+	queueWait time.Duration
+	// errorCooldown pauses fresh lookups after a transient failure: a transport
+	// error or timeout, a 5xx, or a malformed response.
+	errorCooldown time.Duration
 }
+
+const (
+	defaultProviderTimeout       = 10 * time.Second
+	defaultProviderErrorCooldown = 5 * time.Second
+)
+
 type providerState struct {
 	Remaining int    `json:"remaining"`
 	Reset     int64  `json:"reset"`
@@ -38,7 +49,17 @@ type providerUnavailable struct {
 func (e *providerUnavailable) Error() string { return "provider unavailable: " + e.reason }
 
 func newProviderClient(client *http.Client, endpoint string, metrics *serviceMetrics, cache cacheStore) *providerClient {
-	return &providerClient{client: client, endpoint: endpoint, gate: make(chan struct{}, 1), now: time.Now, metrics: metrics, cache: cache, state: providerState{Remaining: -1}}
+	return &providerClient{
+		client:        client,
+		endpoint:      endpoint,
+		gate:          make(chan struct{}, 1),
+		now:           time.Now,
+		metrics:       metrics,
+		cache:         cache,
+		state:         providerState{Remaining: -1},
+		queueWait:     defaultProviderTimeout,
+		errorCooldown: defaultProviderErrorCooldown,
+	}
 }
 func (c *providerClient) publish() {
 	if c.metrics == nil {
@@ -63,7 +84,7 @@ func (c *providerClient) persist(ctx context.Context) {
 	}
 }
 func (c *providerClient) query(ctx context.Context, key, ip string, maxAge int) (abuseResp, error) {
-	queueCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	queueCtx, cancel := context.WithTimeout(ctx, c.queueWait)
 	defer cancel()
 	select {
 	case c.gate <- struct{}{}:
@@ -124,7 +145,7 @@ func (c *providerClient) query(ctx context.Context, key, ip string, maxAge int) 
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return abuseResp{}, ctx.Err()
 		}
-		return abuseResp{}, c.pause(ctx, now.Add(30*time.Second), "transport")
+		return abuseResp{}, c.pause(ctx, now.Add(c.errorCooldown), "transport")
 	}
 	defer resp.Body.Close()
 	remaining, validRemaining := nonnegativeHeader(resp.Header, "X-RateLimit-Remaining")
@@ -150,7 +171,7 @@ func (c *providerClient) query(ctx context.Context, key, ip string, maxAge int) 
 		}
 	}
 	if resp.StatusCode != http.StatusOK {
-		delay := 30 * time.Second
+		delay := c.errorCooldown
 		if resp.StatusCode == 401 || resp.StatusCode == 403 {
 			delay = 5 * time.Minute
 		}
@@ -167,10 +188,10 @@ func (c *providerClient) query(ctx context.Context, key, ip string, maxAge int) 
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&wire); err != nil {
-		return abuseResp{}, c.pause(ctx, now.Add(30*time.Second), "invalid_response")
+		return abuseResp{}, c.pause(ctx, now.Add(c.errorCooldown), "invalid_response")
 	}
 	if wire.Data == nil || wire.Data.Score == nil || wire.Data.Reports == nil || *wire.Data.Score < 0 || *wire.Data.Score > 100 || *wire.Data.Reports < 0 {
-		return abuseResp{}, c.pause(ctx, now.Add(30*time.Second), "invalid_response")
+		return abuseResp{}, c.pause(ctx, now.Add(c.errorCooldown), "invalid_response")
 	}
 	var out abuseResp
 	out.Data.AbuseConfidenceScore = *wire.Data.Score

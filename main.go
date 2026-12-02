@@ -98,11 +98,12 @@ type abuseQueryFunc func(context.Context, string, string, int) (abuseResp, error
 type lookupSource string
 
 const (
-	lookupSourceAPI     lookupSource = "api"
-	lookupSourceCache   lookupSource = "cache"
-	lookupSourceCIDR    lookupSource = "cidr"
-	lookupSourceRequest lookupSource = "request"
-	lookupSourceService lookupSource = "service"
+	lookupSourceAPI      lookupSource = "api"
+	lookupSourceCache    lookupSource = "cache"
+	lookupSourceCIDR     lookupSource = "cidr"
+	lookupSourceRequest  lookupSource = "request"
+	lookupSourceService  lookupSource = "service"
+	lookupSourceFailOpen lookupSource = "fail_open"
 )
 
 type abuseLookup struct {
@@ -122,6 +123,9 @@ func main() {
 	cacheTTL := time.Duration(env.GetInt("CACHE_TTL_SECONDS", 3600, false)) * time.Second
 	valkeyURL := env.GetStr("VALKEY_URL", "redis://valkey:6379/0", false)
 	port := env.GetInt("PORT", 8080, false)
+	providerTimeout := positiveSeconds("ABUSEIPDB_TIMEOUT_SECONDS", defaultProviderTimeout)
+	providerErrorCooldown := positiveSeconds("ABUSEIPDB_ERROR_COOLDOWN_SECONDS", defaultProviderErrorCooldown)
+	failOpen := env.GetBool("FAIL_OPEN", false)
 	metricsEnabled := env.GetBool("METRICS_ENABLED", false)
 	metricsAddr := env.GetStr("METRICS_ADDR", ":9090", false)
 	skipCIDRsRaw := env.GetStr(
@@ -156,14 +160,19 @@ func main() {
 		}
 	}
 
+	provider := newProviderClient(&http.Client{Timeout: providerTimeout}, abuseURL, metrics, cache)
+	provider.queueWait = providerTimeout
+	provider.errorCooldown = providerErrorCooldown
+
 	checkHandler := &checker{
 		apiKey:    apiKey,
 		threshold: threshold,
+		failOpen:  failOpen,
 		maxAge:    maxAge,
 		cacheTTL:  cacheTTL,
 		skipCIDRs: skipCIDRs,
 		cache:     cache,
-		query:     newProviderClient(&http.Client{Timeout: 3 * time.Second}, abuseURL, metrics, cache).query,
+		query:     provider.query,
 		logger:    logger,
 		metrics:   metrics,
 	}
@@ -181,6 +190,20 @@ func main() {
 		logger.Event(levelError, "auth_server_error", field("error", err))
 		os.Exit(1)
 	}
+}
+
+// positiveSeconds reads a whole number of seconds, falling back to def when the
+// variable is unset and exiting when it is not a positive integer.
+func positiveSeconds(key string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds <= 0 {
+		log.Fatalf("invalid %s: must be a positive whole number of seconds", key)
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func lookupAbuseData(

@@ -30,6 +30,9 @@ type requestMetadata struct {
 type checker struct {
 	apiKey    string
 	threshold int
+	// failOpen allows requests when no reputation decision is available
+	// because AbuseIPDB or the cache failed. Cached decisions still apply.
+	failOpen  bool
 	maxAge    int
 	cacheTTL  time.Duration
 	skipCIDRs []*net.IPNet
@@ -47,6 +50,7 @@ func (c *checker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	metadata := metadataFromRequest(r)
 	c.logger.Event(levelTrace, "auth_request", requestLogFields(metadata)...)
+	policy := c.policyForRequest(r)
 
 	if metadata.clientIP == "" {
 		c.recordError(w, metadata, lookupSourceRequest, "missing client IP", http.StatusBadRequest, time.Since(started))
@@ -64,7 +68,7 @@ func (c *checker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		duration := time.Since(started)
 		setDecisionHeaders(w, "allowed", lookupSourceCIDR, score, reports)
 		c.metrics.recordDecision("allowed", lookupSourceCIDR, &score, duration)
-		c.logDecision(levelInfo, metadata, "allowed", lookupSourceCIDR, score, reports, http.StatusOK, duration)
+		c.logDecision(levelInfo, metadata, "allowed", lookupSourceCIDR, score, reports, policy.threshold, http.StatusOK, duration)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("OK"))
 		return
@@ -81,6 +85,23 @@ func (c *checker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			source, message = lookupSourceCache, "Cache error"
 		case errors.Is(err, errAbuseLookup):
 			source, message = lookupSourceAPI, "AbuseIPDB error"
+		}
+		if policy.failOpen {
+			duration := time.Since(started)
+			w.Header().Set(headerAbuseDecision, "allowed")
+			w.Header().Set(headerAbuseSource, string(lookupSourceFailOpen))
+			c.metrics.recordDecision("allowed", lookupSourceFailOpen, nil, duration)
+			fields := append(requestLogFields(metadata),
+				field("decision", "allowed"),
+				field("source", lookupSourceFailOpen),
+				field("status", http.StatusOK),
+				field("duration_ms", durationMilliseconds(duration)),
+				field("error", err.Error()),
+			)
+			c.logger.Event(levelWarn, "auth_decision", fields...)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+			return
 		}
 		status := http.StatusBadGateway
 		var unavailable *providerUnavailable
@@ -100,7 +121,7 @@ func (c *checker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	decision := "allowed"
 	status := http.StatusOK
 	level := levelInfo
-	if isBlocked(score, c.threshold) {
+	if isBlocked(score, policy.threshold) {
 		decision = "blocked"
 		status = http.StatusForbidden
 		level = levelWarn
@@ -109,7 +130,7 @@ func (c *checker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setDecisionHeaders(w, decision, lookup.source, score, reports)
 	duration := time.Since(started)
 	c.metrics.recordDecision(decision, lookup.source, &score, duration)
-	c.logDecision(level, metadata, decision, lookup.source, score, reports, status, duration)
+	c.logDecision(level, metadata, decision, lookup.source, score, reports, policy.threshold, status, duration)
 	if status == http.StatusForbidden {
 		http.Error(w, fmt.Sprintf("Blocked (score=%d, reports=%d)", score, reports), status)
 		return
@@ -117,6 +138,35 @@ func (c *checker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte("OK"))
+}
+
+// requestPolicy is the blocking policy for one request. A ForwardAuth middleware
+// can override the service defaults in the query string of its address, for
+// example http://abuseipdb-auth:8080/check?threshold=75&fail_open=true, so each
+// Traefik router can use its own policy.
+type requestPolicy struct {
+	threshold int
+	failOpen  bool
+}
+
+func (c *checker) policyForRequest(r *http.Request) requestPolicy {
+	policy := requestPolicy{threshold: c.threshold, failOpen: c.failOpen}
+	query := r.URL.Query()
+	if raw := query.Get("threshold"); raw != "" {
+		if threshold, err := strconv.Atoi(raw); err == nil && threshold >= 0 && threshold <= 101 {
+			policy.threshold = threshold
+		} else {
+			c.logger.Event(levelWarn, "invalid_policy_override", field("parameter", "threshold"), field("value", sanitizeLogText(raw, 32)))
+		}
+	}
+	if raw := query.Get("fail_open"); raw != "" {
+		if failOpen, err := strconv.ParseBool(raw); err == nil {
+			policy.failOpen = failOpen
+		} else {
+			c.logger.Event(levelWarn, "invalid_policy_override", field("parameter", "fail_open"), field("value", sanitizeLogText(raw, 32)))
+		}
+	}
+	return policy
 }
 
 func (c *checker) recordError(w http.ResponseWriter, metadata requestMetadata, source lookupSource, message string, status int, duration time.Duration) {
@@ -136,13 +186,13 @@ func (c *checker) recordError(w http.ResponseWriter, metadata requestMetadata, s
 	}
 }
 
-func (c *checker) logDecision(level logLevel, metadata requestMetadata, decision string, source lookupSource, score, reports, status int, duration time.Duration) {
+func (c *checker) logDecision(level logLevel, metadata requestMetadata, decision string, source lookupSource, score, reports, threshold, status int, duration time.Duration) {
 	fields := append(requestLogFields(metadata),
 		field("decision", decision),
 		field("source", source),
 		field("score", score),
 		field("reports", reports),
-		field("threshold", c.threshold),
+		field("threshold", threshold),
 		field("status", status),
 		field("duration_ms", durationMilliseconds(duration)),
 	)

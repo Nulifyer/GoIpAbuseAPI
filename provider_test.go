@@ -103,7 +103,7 @@ func TestProviderRecoveryAndMalformedResponses(t *testing.T) {
 		status int
 		body   string
 		wait   time.Duration
-	}{{"server", 500, "", 30 * time.Second}, {"auth", 401, "", 5 * time.Minute}, {"invalid_json", 200, "broken", 30 * time.Second}, {"missing_score", 200, `{"data":{}}`, 30 * time.Second}, {"bad_score", 200, `{"data":{"abuseConfidenceScore":101,"totalReports":0}}`, 30 * time.Second}} {
+	}{{"server", 500, "", defaultProviderErrorCooldown}, {"auth", 401, "", 5 * time.Minute}, {"invalid_json", 200, "broken", defaultProviderErrorCooldown}, {"missing_score", 200, `{"data":{}}`, defaultProviderErrorCooldown}, {"bad_score", 200, `{"data":{"abuseConfidenceScore":101,"totalReports":0}}`, defaultProviderErrorCooldown}} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now().Truncate(time.Second)
 			calls := 0
@@ -125,7 +125,11 @@ func TestProviderRecoveryAndMalformedResponses(t *testing.T) {
 			if _, err := c.query(context.Background(), "key", "8.8.4.4", 90); err == nil || calls != 1 {
 				t.Fatal("cooldown failed")
 			}
-			now = now.Add(tc.wait)
+			now = now.Add(tc.wait - time.Second)
+			if _, err := c.query(context.Background(), "key", "8.8.4.4", 90); err == nil || calls != 1 {
+				t.Fatal("cooldown ended early")
+			}
+			now = now.Add(time.Second)
 			if got, err := c.query(context.Background(), "key", "8.8.4.4", 90); err != nil || got.Data.AbuseConfidenceScore != 1 || calls != 2 {
 				t.Fatalf("recovery %v %v", got, err)
 			}
@@ -174,5 +178,62 @@ func TestQuota429HonorsLongerResetAndPersistsUnknownHeaderFallback(t *testing.T)
 			t.Fatal("lookup issued before cooldown expired")
 		}
 		srv.Close()
+	}
+}
+
+func TestProviderTimeoutUsesConfiguredErrorCooldown(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			time.Sleep(200 * time.Millisecond)
+		}
+		fmt.Fprint(w, `{"data":{"abuseConfidenceScore":7,"totalReports":1}}`)
+	}))
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = 50 * time.Millisecond
+	c := newProviderClient(client, srv.URL, nil, nil)
+	c.errorCooldown = 2 * time.Second
+	c.now = func() time.Time { return now }
+
+	_, err := c.query(context.Background(), "key", "8.8.8.8", 90)
+	var unavailable *providerUnavailable
+	if !errors.As(err, &unavailable) || unavailable.reason != "transport" || !unavailable.until.Equal(now.Add(2*time.Second)) {
+		t.Fatalf("timeout err=%v", err)
+	}
+	now = now.Add(time.Second)
+	if _, err := c.query(context.Background(), "key", "8.8.4.4", 90); err == nil || calls.Load() != 1 {
+		t.Fatalf("lookup issued during cooldown: err=%v calls=%d", err, calls.Load())
+	}
+	now = now.Add(time.Second)
+	got, err := c.query(context.Background(), "key", "8.8.4.4", 90)
+	if err != nil || got.Data.AbuseConfidenceScore != 7 {
+		t.Fatalf("recovery got=%v err=%v", got, err)
+	}
+}
+
+func TestProviderQueueWaitIsConfigurable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"data":{"abuseConfidenceScore":0,"totalReports":0}}`)
+	}))
+	defer srv.Close()
+
+	// Another lookup holds the provider slot for 100ms.
+	newBusyClient := func(wait time.Duration) *providerClient {
+		c := newProviderClient(srv.Client(), srv.URL, nil, nil)
+		c.queueWait = wait
+		c.gate <- struct{}{}
+		time.AfterFunc(100*time.Millisecond, func() { <-c.gate })
+		return c
+	}
+
+	_, err := newBusyClient(20*time.Millisecond).query(context.Background(), "key", "1.1.1.1", 90)
+	var unavailable *providerUnavailable
+	if !errors.As(err, &unavailable) || unavailable.reason != "busy" {
+		t.Fatalf("short queue wait err=%v", err)
+	}
+	if _, err := newBusyClient(5*time.Second).query(context.Background(), "key", "1.0.0.1", 90); err != nil {
+		t.Fatalf("queued lookup failed: %v", err)
 	}
 }
