@@ -133,6 +133,7 @@ func main() {
 	providerQueueWait := positiveSeconds("ABUSEIPDB_QUEUE_WAIT_SECONDS", providerTimeout)
 	providerErrorCooldown := positiveSeconds("ABUSEIPDB_ERROR_COOLDOWN_SECONDS", defaultProviderErrorCooldown)
 	providerConcurrency := intInRange("ABUSEIPDB_MAX_CONCURRENT", defaultProviderConcurrency, 1, 64)
+	providerSlowLookup := positiveSeconds("ABUSEIPDB_SLOW_LOOKUP_SECONDS", defaultProviderSlowLookup)
 	failOpen := env.GetBool("FAIL_OPEN", false)
 	metricsEnabled := env.GetBool("METRICS_ENABLED", false)
 	metricsAddr := env.GetStr("METRICS_ADDR", ":9090", false)
@@ -156,6 +157,7 @@ func main() {
 		field("queue_wait_seconds", providerQueueWait.Seconds()),
 		field("error_cooldown_seconds", providerErrorCooldown.Seconds()),
 		field("max_concurrent", providerConcurrency),
+		field("slow_lookup_seconds", providerSlowLookup.Seconds()),
 	)
 
 	opts, err := redis.ParseURL(valkeyURL)
@@ -179,6 +181,8 @@ func main() {
 	provider.queueWait = providerQueueWait
 	provider.errorCooldown = providerErrorCooldown
 	provider.maxConcurrent = providerConcurrency
+	provider.slowLookup = providerSlowLookup
+	provider.logger = logger
 
 	checkHandler := &checker{
 		apiKey:    apiKey,

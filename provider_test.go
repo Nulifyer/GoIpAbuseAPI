@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -329,5 +330,59 @@ func TestProviderTransportErrorKeepsCauseWithoutURL(t *testing.T) {
 	}
 	if strings.Contains(msg, "203.0.113.9") || strings.Contains(msg, srv.URL) {
 		t.Fatalf("error repeats the request URL: %q", msg)
+	}
+}
+
+func TestProviderLogsStepTimingsForSlowAndFailedLookups(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ipAddress") == "203.0.113.2" {
+			time.Sleep(200 * time.Millisecond)
+		} else {
+			time.Sleep(30 * time.Millisecond)
+		}
+		fmt.Fprint(w, `{"data":{"abuseConfidenceScore":0,"totalReports":0}}`)
+	}))
+	defer srv.Close()
+	var buf bytes.Buffer
+	client := srv.Client()
+	client.Timeout = 100 * time.Millisecond
+	c := newProviderClient(client, srv.URL, nil, nil)
+	c.logger = newLoggerWithWriter(levelInfo, logFormatJSON, &buf)
+	c.slowLookup = 20 * time.Millisecond
+	c.errorCooldown = time.Millisecond
+
+	if _, err := c.query(context.Background(), "key", "203.0.113.1", 90); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, err := c.query(context.Background(), "key", "203.0.113.2", 90); err == nil {
+		t.Fatal("timeout allowed")
+	}
+	var lines []map[string]any
+	for _, l := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatalf("bad log line %q", l)
+		}
+		lines = append(lines, m)
+	}
+	if len(lines) != 2 {
+		t.Fatalf("want a slow line and a failure line, got %d: %s", len(lines), buf.String())
+	}
+	slow, failed := lines[0], lines[1]
+	for _, key := range []string{"total_ms", "connect_ms", "server_ms", "client_ip"} {
+		if _, ok := slow[key]; !ok {
+			t.Fatalf("slow lookup log lacks %s: %v", key, slow)
+		}
+	}
+	if slow["event"] != "provider_lookup_slow" || slow["level"] != "INFO" || slow["status"] != float64(200) {
+		t.Fatalf("slow lookup log: %v", slow)
+	}
+	if failed["level"] != "WARN" || !strings.Contains(fmt.Sprint(failed["error"]), "Client.Timeout") {
+		t.Fatalf("failed lookup log: %v", failed)
+	}
+	// The request reached the server, so the hang shows up as server time.
+	if ms, _ := failed["server_ms"].(float64); ms < 80 {
+		t.Fatalf("hang not attributed to the server step: %v", failed)
 	}
 }

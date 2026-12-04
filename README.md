@@ -29,7 +29,8 @@ Every setting has a default. An invalid value, such as `FAIL_OPEN=yes please` or
 | `ABUSE_SCORE_THRESHOLD` | ❌ | `25` | Block if score >= threshold (`0`–`101`; `101` never blocks) |
 | `ABUSEIPDB_MAX_AGE_DAYS` | ❌ | `90` | Max age for AbuseIPDB reports (`1`–`365`) |
 | `CACHE_TTL_SECONDS` | ❌ | `3600` | How long a decision is cached. Each fresh IP costs one AbuseIPDB check per TTL |
-| `ABUSEIPDB_TIMEOUT_SECONDS` | ❌ | `3` | Time limit for one AbuseIPDB request, including DNS, connect and TLS. A visitor's first request waits at most this long |
+| `ABUSEIPDB_TIMEOUT_SECONDS` | ❌ | `5` | Time limit for one AbuseIPDB request, including DNS, connect and TLS. A visitor's first request waits at most this long. A healthy lookup takes 150–250 ms; the default leaves room for the 3 s retry stalls that DNS and lost connection attempts add on some networks |
+| `ABUSEIPDB_SLOW_LOOKUP_SECONDS` | ❌ | `1` | Lookups slower than this are logged as `provider_lookup_slow` with the time each step took. Failed lookups always are |
 | `ABUSEIPDB_QUEUE_WAIT_SECONDS` | ❌ | timeout | How long a fresh lookup waits for a free slot when `ABUSEIPDB_MAX_CONCURRENT` lookups are already running |
 | `ABUSEIPDB_MAX_CONCURRENT` | ❌ | `4` | Most AbuseIPDB requests in flight at once (`1`–`64`). Fewer run while the remaining quota is unknown or low |
 | `ABUSEIPDB_ERROR_COOLDOWN_SECONDS` | ❌ | `5` | Pause on fresh lookups after a timeout, network error, 5xx, or malformed response |
@@ -171,6 +172,12 @@ minutes. Valid Retry-After timing can extend these pauses. The log line names
 the cause of a transport failure, for example
 `provider unavailable: transport: dial tcp: lookup api.abuseipdb.com: i/o timeout`
 or `... (Client.Timeout exceeded while awaiting headers)`.
+
+Slow and failed lookups also log a `provider_lookup_slow` line with the time
+each step took: `dns_ms`, `connect_ms`, `tls_ms`, `server_ms` (request sent to
+first response byte), `total_ms`, and `reused_conn`, which is true when an open
+connection skipped DNS, connect and TLS. A step that never finished is timed to
+the moment of failure, so a hang shows up in the step that hung.
 
 A lookup keeps running when the client that started it hangs up; scanners often
 give up after a second or two. The answer is cached, so that IP's next request

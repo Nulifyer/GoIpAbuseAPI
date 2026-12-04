@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"sync"
@@ -38,10 +40,17 @@ type providerClient struct {
 	// errorCooldown pauses fresh lookups after a transient failure: a transport
 	// error or timeout, a 5xx, or a malformed response.
 	errorCooldown time.Duration
+	// slowLookup is the duration above which a lookup is logged with the time
+	// each step took (DNS, connect, TLS, AbuseIPDB's answer). Failures always are.
+	slowLookup time.Duration
+	logger     logger
 }
 
 const (
-	defaultProviderTimeout       = 3 * time.Second
+	// Comfortably above the 3 s retry stalls some networks add to DNS or
+	// connection setup; a healthy lookup takes 150–250 ms.
+	defaultProviderTimeout       = 5 * time.Second
+	defaultProviderSlowLookup    = time.Second
 	defaultProviderErrorCooldown = 5 * time.Second
 	defaultProviderConcurrency   = 4
 )
@@ -79,7 +88,80 @@ func newProviderClient(client *http.Client, endpoint string, metrics *serviceMet
 		maxConcurrent: defaultProviderConcurrency,
 		queueWait:     defaultProviderTimeout,
 		errorCooldown: defaultProviderErrorCooldown,
+		slowLookup:    defaultProviderSlowLookup,
+		logger:        logger{level: levelError + 1},
 	}
+}
+
+// lookupTrace records when each step of one AbuseIPDB request happened.
+// Callbacks can run on other goroutines (parallel dials), hence the mutex.
+type lookupTrace struct {
+	mu                       sync.Mutex
+	start                    time.Time
+	dnsStart, dnsDone        time.Time
+	connectStart, connectEnd time.Time
+	tlsStart, tlsDone        time.Time
+	wrote, firstByte         time.Time
+	reused                   bool
+	remote                   string
+}
+
+func newLookupTrace(start time.Time) (*lookupTrace, *httptrace.ClientTrace) {
+	t := &lookupTrace{start: start}
+	set := func(field *time.Time) {
+		t.mu.Lock()
+		if field.IsZero() {
+			*field = time.Now()
+		}
+		t.mu.Unlock()
+	}
+	return t, &httptrace.ClientTrace{
+		DNSStart:     func(httptrace.DNSStartInfo) { set(&t.dnsStart) },
+		DNSDone:      func(httptrace.DNSDoneInfo) { set(&t.dnsDone) },
+		ConnectStart: func(string, string) { set(&t.connectStart) },
+		ConnectDone: func(_, addr string, err error) {
+			if err == nil {
+				set(&t.connectEnd)
+			}
+		},
+		TLSHandshakeStart: func() { set(&t.tlsStart) },
+		TLSHandshakeDone:  func(_ tls.ConnectionState, _ error) { set(&t.tlsDone) },
+		GotConn: func(info httptrace.GotConnInfo) {
+			t.mu.Lock()
+			t.reused = info.Reused
+			if info.Conn != nil {
+				t.remote = info.Conn.RemoteAddr().String()
+			}
+			t.mu.Unlock()
+		},
+		WroteRequest:         func(httptrace.WroteRequestInfo) { set(&t.wrote) },
+		GotFirstResponseByte: func() { set(&t.firstByte) },
+	}
+}
+
+// fields reports each step in milliseconds. A step that started but never
+// finished runs to `end`, so a hang shows up in the step that hung.
+func (t *lookupTrace) fields(end time.Time) []logField {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	step := func(name string, from, to time.Time) []logField {
+		if from.IsZero() {
+			return nil
+		}
+		if to.IsZero() {
+			to = end
+		}
+		return []logField{field(name, durationMilliseconds(to.Sub(from)))}
+	}
+	out := []logField{field("total_ms", durationMilliseconds(end.Sub(t.start))), field("reused_conn", t.reused)}
+	if t.remote != "" {
+		out = append(out, field("remote", t.remote))
+	}
+	out = append(out, step("dns_ms", t.dnsStart, t.dnsDone)...)
+	out = append(out, step("connect_ms", t.connectStart, t.connectEnd)...)
+	out = append(out, step("tls_ms", t.tlsStart, t.tlsDone)...)
+	out = append(out, step("server_ms", t.wrote, t.firstByte)...)
+	return out
 }
 
 // publish copies the state to the metrics. Callers hold mu.
@@ -195,7 +277,8 @@ func (c *providerClient) query(ctx context.Context, key, ip string, maxAge int) 
 		return abuseResp{}, errors.Join(err, &providerUnavailable{c.now().Add(time.Second), "canceled", true, nil})
 	}
 	now := c.now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint, nil)
+	trace, clientTrace := newLookupTrace(time.Now())
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, clientTrace), http.MethodGet, c.endpoint, nil)
 	if err != nil {
 		return abuseResp{}, err
 	}
@@ -206,6 +289,21 @@ func (c *providerClient) query(ctx context.Context, key, ip string, maxAge int) 
 	req.Header.Set("Key", key)
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.client.Do(req)
+	if took := time.Since(trace.start); err != nil || took >= c.slowLookup {
+		level, fields := levelWarn, append([]logField{field("client_ip", ip)}, trace.fields(time.Now())...)
+		if err != nil {
+			cause := err
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				cause = urlErr.Err // without the request URL
+			}
+			fields = append(fields, field("error", cause))
+		} else {
+			level = levelInfo
+			fields = append(fields, field("status", resp.StatusCode))
+		}
+		c.logger.Event(level, "provider_lookup_slow", fields...)
+	}
 	if err != nil {
 		// Caller cancellation is not evidence of a provider outage.
 		if errors.Is(ctx.Err(), context.Canceled) {
