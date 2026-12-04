@@ -21,13 +21,17 @@ It checks the client IP against **AbuseIPDB**, caches results in **Valkey/Redis*
 
 ## Environment Variables
 
+Every setting has a default. An invalid value, such as `FAIL_OPEN=yes please` or a threshold of `75%`, stops the service at startup with a message naming the variable, rather than quietly using the default. Times are in seconds and may have a fraction (`2.5`). The service logs the settings it runs with in its `service_start` line.
+
 | Variable | Required | Default | Description |
 |---------|----------|---------|-------------|
 | `ABUSEIPDB_API_KEY` | ✅ | — | AbuseIPDB API key |
-| `ABUSE_SCORE_THRESHOLD` | ❌ | `25` | Block if score >= threshold |
-| `ABUSEIPDB_MAX_AGE_DAYS` | ❌ | `90` | Max age for AbuseIPDB reports |
-| `CACHE_TTL_SECONDS` | ❌ | `3600` | Cache TTL in seconds |
-| `ABUSEIPDB_TIMEOUT_SECONDS` | ❌ | `10` | Time limit for one AbuseIPDB request, and for waiting behind the request in flight |
+| `ABUSE_SCORE_THRESHOLD` | ❌ | `25` | Block if score >= threshold (`0`–`101`; `101` never blocks) |
+| `ABUSEIPDB_MAX_AGE_DAYS` | ❌ | `90` | Max age for AbuseIPDB reports (`1`–`365`) |
+| `CACHE_TTL_SECONDS` | ❌ | `3600` | How long a decision is cached. Each fresh IP costs one AbuseIPDB check per TTL |
+| `ABUSEIPDB_TIMEOUT_SECONDS` | ❌ | `3` | Time limit for one AbuseIPDB request, including DNS, connect and TLS. A visitor's first request waits at most this long |
+| `ABUSEIPDB_QUEUE_WAIT_SECONDS` | ❌ | timeout | How long a fresh lookup waits for a free slot when `ABUSEIPDB_MAX_CONCURRENT` lookups are already running |
+| `ABUSEIPDB_MAX_CONCURRENT` | ❌ | `4` | Most AbuseIPDB requests in flight at once (`1`–`64`). Fewer run while the remaining quota is unknown or low |
 | `ABUSEIPDB_ERROR_COOLDOWN_SECONDS` | ❌ | `5` | Pause on fresh lookups after a timeout, network error, 5xx, or malformed response |
 | `FAIL_OPEN` | ❌ | `false` | Allow requests that have no cached decision when AbuseIPDB or the cache fails |
 | `VALKEY_URL` | ❌ | `redis://valkey:6379/0` | Valkey/Redis connection URL |
@@ -155,16 +159,25 @@ GeoIP and crawler classification are intentionally left to the downstream log pi
 
 ## Provider outage and quota handling
 
-The provider client serializes fresh lookups across IPs and reads the documented
-X-RateLimit-Remaining, X-RateLimit-Reset and Retry-After headers. A successful final
+The provider client runs up to `ABUSEIPDB_MAX_CONCURRENT` fresh lookups at once
+and reads the documented X-RateLimit-Remaining, X-RateLimit-Reset and Retry-After
+headers. While the remaining quota is unknown, one lookup runs to learn it; when
+fewer checks remain than the limit, only that many run. A successful final
 quota slot is cached normally. Later fresh lookups are suppressed until reset.
 A 429 without usable timing waits one hour. Timeouts, network errors, 5xx
 responses and malformed responses pause fresh lookups for
 `ABUSEIPDB_ERROR_COOLDOWN_SECONDS` (default 5); authentication failures pause five
-minutes. Valid Retry-After timing can extend these pauses. Caller cancellation
-alone does not start a provider cooldown.
+minutes. Valid Retry-After timing can extend these pauses. The log line names
+the cause of a transport failure, for example
+`provider unavailable: transport: dial tcp: lookup api.abuseipdb.com: i/o timeout`
+or `... (Client.Timeout exceeded while awaiting headers)`.
 
-Fresh lookup queue waits are bounded by `ABUSEIPDB_TIMEOUT_SECONDS`; a saturated
+A lookup keeps running when the client that started it hangs up; scanners often
+give up after a second or two. The answer is cached, so that IP's next request
+gets a decision, and other requests sharing the lookup are not failed. Caller
+cancellation does not start a provider cooldown.
+
+Fresh lookup queue waits are bounded by `ABUSEIPDB_QUEUE_WAIT_SECONDS`; a saturated
 queue returns unavailable without an outbound call. Cached allowed and blocked decisions remain authoritative until their existing
 TTL expires. An uncached lookup during cooldown returns 503 with Retry-After,
 unless fail-open is enabled, which allows it and logs the reason. No hostname bypass is introduced. Quota and

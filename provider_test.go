@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sync/singleflight"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -138,7 +139,7 @@ func TestProviderRecoveryAndMalformedResponses(t *testing.T) {
 }
 func TestProviderCanceledQueueDoesNotSpendQuota(t *testing.T) {
 	c := newProviderClient(http.DefaultClient, "http://unused.invalid", nil, nil)
-	c.gate <- struct{}{}
+	c.inflight = c.maxConcurrent
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := c.query(ctx, "key", "8.8.8.8", 90); !errors.Is(err, context.Canceled) {
@@ -223,8 +224,9 @@ func TestProviderQueueWaitIsConfigurable(t *testing.T) {
 	newBusyClient := func(wait time.Duration) *providerClient {
 		c := newProviderClient(srv.Client(), srv.URL, nil, nil)
 		c.queueWait = wait
-		c.gate <- struct{}{}
-		time.AfterFunc(100*time.Millisecond, func() { <-c.gate })
+		c.maxConcurrent = 1
+		c.inflight = 1
+		time.AfterFunc(100*time.Millisecond, c.release)
 		return c
 	}
 
@@ -235,5 +237,97 @@ func TestProviderQueueWaitIsConfigurable(t *testing.T) {
 	}
 	if _, err := newBusyClient(5*time.Second).query(context.Background(), "key", "1.0.0.1", 90); err != nil {
 		t.Fatalf("queued lookup failed: %v", err)
+	}
+}
+
+// knownQuota makes the client believe plenty of quota is left.
+func knownQuota(c *providerClient, remaining int) {
+	c.mu.Lock()
+	c.state.Remaining = remaining
+	c.loaded = true
+	c.mu.Unlock()
+}
+
+// concurrencyServer answers after a short delay and records the most requests
+// it saw at once.
+func concurrencyServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	var current, peak atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := current.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+		current.Add(-1)
+		fmt.Fprint(w, `{"data":{"abuseConfidenceScore":0,"totalReports":0}}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &peak
+}
+
+func TestProviderRunsLookupsConcurrently(t *testing.T) {
+	srv, peak := concurrencyServer(t)
+	c := newProviderClient(srv.Client(), srv.URL, nil, nil)
+	knownQuota(c, 500)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.query(context.Background(), "key", fmt.Sprintf("198.51.100.%d", i), 90); err != nil {
+				t.Errorf("lookup %d: %v", i, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := peak.Load(); got != int32(defaultProviderConcurrency) {
+		t.Fatalf("peak concurrent lookups = %d, want %d", got, defaultProviderConcurrency)
+	}
+}
+
+func TestProviderLimitsConcurrencyToRemainingQuota(t *testing.T) {
+	for _, tc := range []struct {
+		remaining int
+		want      int32
+	}{{-1, 1}, {2, 2}} {
+		srv, peak := concurrencyServer(t)
+		c := newProviderClient(srv.Client(), srv.URL, nil, nil)
+		knownQuota(c, tc.remaining)
+		var wg sync.WaitGroup
+		for i := range 6 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = c.query(context.Background(), "key", fmt.Sprintf("198.51.100.%d", i), 90)
+			}()
+		}
+		wg.Wait()
+		if got := peak.Load(); got != tc.want {
+			t.Fatalf("remaining %d: peak concurrent lookups = %d, want %d", tc.remaining, got, tc.want)
+		}
+	}
+}
+
+func TestProviderTransportErrorKeepsCauseWithoutURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer srv.Close()
+	client := srv.Client()
+	client.Timeout = 50 * time.Millisecond
+	c := newProviderClient(client, srv.URL, nil, nil)
+	_, err := c.query(context.Background(), "key", "203.0.113.9", 90)
+	if err == nil {
+		t.Fatal("timeout allowed")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "transport: ") || !strings.Contains(msg, "awaiting headers") {
+		t.Fatalf("error lacks cause: %q", msg)
+	}
+	if strings.Contains(msg, "203.0.113.9") || strings.Contains(msg, srv.URL) {
+		t.Fatalf("error repeats the request URL: %q", msg)
 	}
 }

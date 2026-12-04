@@ -49,12 +49,18 @@ func (envHelper) GetInt(key string, def int, required bool) int {
 		}
 		return def
 	}
-	i, err := strconv.Atoi(val)
+	i, err := strconv.Atoi(strings.TrimSpace(val))
 	if err != nil {
-		if required {
-			log.Fatalf("invalid %s", key)
-		}
-		return def
+		log.Fatalf("invalid %s: %q is not a whole number", key, val)
+	}
+	return i
+}
+
+// intInRange reads a whole number and exits when it is outside [lo, hi].
+func intInRange(key string, def, lo, hi int) int {
+	i := env.GetInt(key, def, false)
+	if i < lo || i > hi {
+		log.Fatalf("invalid %s: %d is outside %d-%d", key, i, lo, hi)
 	}
 	return i
 }
@@ -66,7 +72,7 @@ func (envHelper) GetBool(key string, def bool) bool {
 	}
 	parsed, err := strconv.ParseBool(value)
 	if err != nil {
-		return def
+		log.Fatalf("invalid %s: %q is not true or false", key, value)
 	}
 	return parsed
 }
@@ -118,13 +124,15 @@ var (
 
 func main() {
 	apiKey := env.GetStr("ABUSEIPDB_API_KEY", "", true)
-	threshold := env.GetInt("ABUSE_SCORE_THRESHOLD", 25, false)
-	maxAge := env.GetInt("ABUSEIPDB_MAX_AGE_DAYS", 90, false)
-	cacheTTL := time.Duration(env.GetInt("CACHE_TTL_SECONDS", 3600, false)) * time.Second
+	threshold := intInRange("ABUSE_SCORE_THRESHOLD", 25, 0, 101)
+	maxAge := intInRange("ABUSEIPDB_MAX_AGE_DAYS", 90, 1, 365)
+	cacheTTL := positiveSeconds("CACHE_TTL_SECONDS", time.Hour)
 	valkeyURL := env.GetStr("VALKEY_URL", "redis://valkey:6379/0", false)
-	port := env.GetInt("PORT", 8080, false)
+	port := intInRange("PORT", 8080, 1, 65535)
 	providerTimeout := positiveSeconds("ABUSEIPDB_TIMEOUT_SECONDS", defaultProviderTimeout)
+	providerQueueWait := positiveSeconds("ABUSEIPDB_QUEUE_WAIT_SECONDS", providerTimeout)
 	providerErrorCooldown := positiveSeconds("ABUSEIPDB_ERROR_COOLDOWN_SECONDS", defaultProviderErrorCooldown)
+	providerConcurrency := intInRange("ABUSEIPDB_MAX_CONCURRENT", defaultProviderConcurrency, 1, 64)
 	failOpen := env.GetBool("FAIL_OPEN", false)
 	metricsEnabled := env.GetBool("METRICS_ENABLED", false)
 	metricsAddr := env.GetStr("METRICS_ADDR", ":9090", false)
@@ -141,6 +149,13 @@ func main() {
 	logger.Event(levelInfo, "service_start",
 		field("log_level", parseLogLevel(logLevel)),
 		field("log_format", parseLogFormat(logFormat)),
+		field("threshold", threshold),
+		field("fail_open", failOpen),
+		field("cache_ttl_seconds", cacheTTL.Seconds()),
+		field("timeout_seconds", providerTimeout.Seconds()),
+		field("queue_wait_seconds", providerQueueWait.Seconds()),
+		field("error_cooldown_seconds", providerErrorCooldown.Seconds()),
+		field("max_concurrent", providerConcurrency),
 	)
 
 	opts, err := redis.ParseURL(valkeyURL)
@@ -161,8 +176,9 @@ func main() {
 	}
 
 	provider := newProviderClient(&http.Client{Timeout: providerTimeout}, abuseURL, metrics, cache)
-	provider.queueWait = providerTimeout
+	provider.queueWait = providerQueueWait
 	provider.errorCooldown = providerErrorCooldown
+	provider.maxConcurrent = providerConcurrency
 
 	checkHandler := &checker{
 		apiKey:    apiKey,
@@ -192,18 +208,18 @@ func main() {
 	}
 }
 
-// positiveSeconds reads a whole number of seconds, falling back to def when the
-// variable is unset and exiting when it is not a positive integer.
+// positiveSeconds reads a number of seconds such as "3" or "2.5", falling back
+// to def when the variable is unset and exiting when it is not positive.
 func positiveSeconds(key string, def time.Duration) time.Duration {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw == "" {
 		return def
 	}
-	seconds, err := strconv.Atoi(raw)
-	if err != nil || seconds <= 0 {
-		log.Fatalf("invalid %s: must be a positive whole number of seconds", key)
+	seconds, err := strconv.ParseFloat(raw, 64)
+	if err != nil || seconds <= 0 || seconds > 86400*365 {
+		log.Fatalf("invalid %s: %q must be a positive number of seconds", key, raw)
 	}
-	return time.Duration(seconds) * time.Second
+	return time.Duration(seconds * float64(time.Second))
 }
 
 func lookupAbuseData(
@@ -218,7 +234,14 @@ func lookupAbuseData(
 	cacheTTL time.Duration,
 ) (abuseLookup, error) {
 	cacheKey := "abuseipdb:" + ip
-	value, err, shared := group.Do(cacheKey, func() (any, error) {
+	// The lookup runs on a context the caller cannot cancel: a client that hangs
+	// up (scanners often give up after a second or two) must not waste the
+	// lookup or fail the other requests sharing it. The result is cached, so the
+	// next request from that IP gets a decision. The HTTP client timeout and the
+	// queue wait still bound it.
+	callerCtx := ctx
+	ctx = context.WithoutCancel(ctx)
+	ch := group.DoChan(cacheKey, func() (any, error) {
 		cached, err := cache.Get(ctx, cacheKey)
 		if err == nil {
 			var data abuseResp
@@ -269,6 +292,17 @@ func lookupAbuseData(
 		}
 		return abuseLookup{response: data, source: lookupSourceAPI}, nil
 	})
+	var (
+		value  any
+		err    error
+		shared bool
+	)
+	select {
+	case res := <-ch:
+		value, err, shared = res.Val, res.Err, res.Shared
+	case <-callerCtx.Done():
+		return abuseLookup{}, fmt.Errorf("%w: %w", errAbuseLookup, callerCtx.Err())
+	}
 	if shared {
 		metrics.recordSharedLookup()
 	}

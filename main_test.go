@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -505,5 +507,77 @@ func TestPositiveSecondsDefault(t *testing.T) {
 	t.Setenv("ABUSEIPDB_TIMEOUT_SECONDS", " 7 ")
 	if got := positiveSeconds("ABUSEIPDB_TIMEOUT_SECONDS", 10*time.Second); got != 7*time.Second {
 		t.Fatalf("parsed = %s", got)
+	}
+}
+
+func TestPositiveSecondsAcceptsFractions(t *testing.T) {
+	t.Setenv("ABUSEIPDB_TIMEOUT_SECONDS", "2.5")
+	if got := positiveSeconds("ABUSEIPDB_TIMEOUT_SECONDS", time.Second); got != 2500*time.Millisecond {
+		t.Fatalf("parsed = %s", got)
+	}
+}
+
+// TestInvalidSettingsExit runs each bad setting in a child process, because the
+// service exits rather than starting with a value it did not ask for.
+func TestInvalidSettingsExit(t *testing.T) {
+	if name := os.Getenv("GOIPABUSE_SETTING_UNDER_TEST"); name != "" {
+		switch name {
+		case "FAIL_OPEN":
+			env.GetBool(name, false)
+		case "ABUSE_SCORE_THRESHOLD":
+			intInRange(name, 25, 0, 101)
+		case "ABUSEIPDB_MAX_CONCURRENT":
+			intInRange(name, 4, 1, 64)
+		default:
+			positiveSeconds(name, time.Second)
+		}
+		os.Exit(0)
+	}
+	for name, value := range map[string]string{
+		"FAIL_OPEN":                 "yes please",
+		"ABUSE_SCORE_THRESHOLD":     "75%",
+		"ABUSEIPDB_MAX_CONCURRENT":  "0",
+		"ABUSEIPDB_TIMEOUT_SECONDS": "-1",
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestInvalidSettingsExit$")
+		cmd.Env = append(os.Environ(), "GOIPABUSE_SETTING_UNDER_TEST="+name, name+"="+value)
+		if err := cmd.Run(); err == nil {
+			t.Errorf("%s=%q was accepted", name, value)
+		}
+	}
+}
+
+func TestLookupContinuesAfterCallerHangsUp(t *testing.T) {
+	cache := &fakeCache{values: make(map[string]string)}
+	var group singleflight.Group
+	finished := make(chan struct{})
+	query := func(ctx context.Context, _, _ string, _ int) (abuseResp, error) {
+		defer close(finished)
+		time.Sleep(100 * time.Millisecond)
+		if err := ctx.Err(); err != nil {
+			return abuseResp{}, err
+		}
+		return abuseResponse(90, 12), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := lookupAbuseData(ctx, cache, &group, query, logger{level: levelError}, nil, "key", "203.0.113.30", 90, time.Hour)
+	if !errors.Is(err, errAbuseLookup) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+	if waited := time.Since(started); waited > 80*time.Millisecond {
+		t.Fatalf("caller waited %s for a lookup it gave up on", waited)
+	}
+	<-finished
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, err := cache.Get(context.Background(), "abuseipdb:203.0.113.30"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("finished lookup was not cached")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
