@@ -8,6 +8,7 @@ It checks the client IP against **AbuseIPDB**, caches results in **Valkey/Redis*
 - AbuseIPDB lookup with configurable max age
 - Cache results in Valkey/Redis
 - CIDR allowlist bypass (skip checks)
+- Hostname bypass for public sites that should never block anyone
 - Text or structured JSON logs
 - Optional Prometheus metrics on a separate listener
 - Coalesced concurrent lookups for the same IP
@@ -38,6 +39,7 @@ Every setting has a default. An invalid value, such as `FAIL_OPEN=yes please` or
 | `VALKEY_URL` | ❌ | `redis://valkey:6379/0` | Valkey/Redis connection URL |
 | `PORT` | ❌ | `8080` | Service port |
 | `DO_NOT_FORWARD_CIDRS` | ❌ | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128,fc00::/7` | CIDRs to skip checks |
+| `SKIP_HOSTS` | ❌ | — | Comma-separated exact hostnames, such as `example.com,www.example.com`, whose requests are allowed without a lookup. See [Skipping hosts](#skipping-hosts) |
 | `LOG_LEVEL` | ❌ | `INFO` | `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` |
 | `LOG_FORMAT` | ❌ | `text` | Log format: `text` or `json` |
 | `METRICS_ENABLED` | ❌ | `false` | Enable the separate Prometheus metrics listener |
@@ -114,6 +116,16 @@ An invalid value is logged as `invalid_policy_override` and the service default 
 
 ---
 
+### Skipping hosts
+
+When the middleware is attached to a Traefik entrypoint, every router on that entrypoint runs it and no router can opt out. `SKIP_HOSTS` exempts chosen sites instead: a request whose `X-Forwarded-Host` is listed is allowed with source `host`, costs no AbuseIPDB check, and is still logged.
+
+Matching ignores case, a port and a trailing dot. Wildcards are refused at startup, so list `www.` names separately.
+
+A client cannot use this to reach another site. Keep `trustForwardHeader=false` on the middleware: Traefik then sets `X-Forwarded-Host` from the request's own `Host` header, which is the header it routes on, so a request that claims a listed host is routed to that host's router.
+
+---
+
 ## Behavior
 - Requests are checked against AbuseIPDB.
 - If the score is **>= threshold**, the request is blocked with `403`.
@@ -130,7 +142,7 @@ Decision logs include the original host, method, sanitized path, result source, 
 {"client_ip":"203.0.113.10","decision":"blocked","duration_ms":1.42,"event":"auth_decision","host":"example.com","level":"WARN","method":"GET","path":"/login","reports":42,"score":100,"source":"cache","status":403,"threshold":25,"timestamp":"2026-08-03T12:00:00Z"}
 ```
 
-Sources are `api`, `cache`, `cidr`, or `fail_open`. Request, cache, API, and internal failures use the `request`, `cache`, `api`, or `service` source respectively.
+Sources are `api`, `cache`, `cidr`, `host`, or `fail_open`. Request, cache, API, and internal failures use the `request`, `cache`, `api`, or `service` source respectively.
 
 ## Prometheus Metrics
 
@@ -187,7 +199,7 @@ cancellation does not start a provider cooldown.
 Fresh lookup queue waits are bounded by `ABUSEIPDB_QUEUE_WAIT_SECONDS`; a saturated
 queue returns unavailable without an outbound call. Cached allowed and blocked decisions remain authoritative until their existing
 TTL expires. An uncached lookup during cooldown returns 503 with Retry-After,
-unless fail-open is enabled, which allows it and logs the reason. No hostname bypass is introduced. Quota and
+unless fail-open is enabled, which allows it and logs the reason. Outages add no hostname bypass; only `SKIP_HOSTS` exempts a host. Quota and
 cooldown state are stored in Valkey as abuseipdb:provider_state and restored by a
 new process. Existing private CIDR bypass policy is unchanged.
 

@@ -107,6 +107,7 @@ const (
 	lookupSourceAPI      lookupSource = "api"
 	lookupSourceCache    lookupSource = "cache"
 	lookupSourceCIDR     lookupSource = "cidr"
+	lookupSourceHost     lookupSource = "host"
 	lookupSourceRequest  lookupSource = "request"
 	lookupSourceService  lookupSource = "service"
 	lookupSourceFailOpen lookupSource = "fail_open"
@@ -143,6 +144,7 @@ func main() {
 		false,
 	)
 	skipCIDRs := mustParseCIDRs(skipCIDRsRaw)
+	skipHosts := mustParseHosts("SKIP_HOSTS")
 
 	logLevel := env.GetStr("LOG_LEVEL", "INFO", false)
 	logFormat := env.GetStr("LOG_FORMAT", "text", false)
@@ -158,6 +160,7 @@ func main() {
 		field("error_cooldown_seconds", providerErrorCooldown.Seconds()),
 		field("max_concurrent", providerConcurrency),
 		field("slow_lookup_seconds", providerSlowLookup.Seconds()),
+		field("skip_hosts", strings.TrimSpace(os.Getenv("SKIP_HOSTS"))),
 	)
 
 	opts, err := redis.ParseURL(valkeyURL)
@@ -191,6 +194,7 @@ func main() {
 		maxAge:    maxAge,
 		cacheTTL:  cacheTTL,
 		skipCIDRs: skipCIDRs,
+		skipHosts: skipHosts,
 		cache:     cache,
 		query:     provider.query,
 		logger:    logger,
@@ -323,6 +327,24 @@ func lookupAbuseData(
 
 func isBlocked(score, threshold int) bool {
 	return score >= threshold
+}
+
+// mustParseHosts reads a comma-separated list of exact hostnames, such as
+// "example.com,www.example.com", and exits on an entry that is not one: a
+// wildcard, port, path or space would not match the way it reads.
+func mustParseHosts(key string) map[string]struct{} {
+	hosts := map[string]struct{}{}
+	for _, part := range strings.Split(os.Getenv(key), ",") {
+		host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(part)), ".")
+		if host == "" {
+			continue
+		}
+		if strings.ContainsAny(host, "*:/ \t") {
+			log.Fatalf("invalid %s: %q must be an exact hostname", key, part)
+		}
+		hosts[host] = struct{}{}
+	}
+	return hosts
 }
 
 func mustParseCIDRs(raw string) []*net.IPNet {

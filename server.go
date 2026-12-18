@@ -36,6 +36,10 @@ type checker struct {
 	maxAge    int
 	cacheTTL  time.Duration
 	skipCIDRs []*net.IPNet
+	// skipHosts are lowercase hostnames whose requests are allowed without a
+	// lookup. Traefik routes on the same Host header it forwards, so a client
+	// that claims one of these hosts reaches only that host's router.
+	skipHosts map[string]struct{}
 	cache     cacheStore
 	query     abuseQueryFunc
 	logger    logger
@@ -64,13 +68,11 @@ func (c *checker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if ipInCIDRs(ip, c.skipCIDRs) {
-		score, reports := 0, 0
-		duration := time.Since(started)
-		setDecisionHeaders(w, "allowed", lookupSourceCIDR, score, reports)
-		c.metrics.recordDecision("allowed", lookupSourceCIDR, &score, duration)
-		c.logDecision(levelInfo, metadata, "allowed", lookupSourceCIDR, score, reports, policy.threshold, http.StatusOK, duration)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("OK"))
+		c.allowWithoutLookup(w, metadata, lookupSourceCIDR, policy, started)
+		return
+	}
+	if _, ok := c.skipHosts[strings.TrimSuffix(metadata.host, ".")]; ok {
+		c.allowWithoutLookup(w, metadata, lookupSourceHost, policy, started)
 		return
 	}
 
@@ -137,6 +139,17 @@ func (c *checker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(status)
+	_, _ = w.Write([]byte("OK"))
+}
+
+// allowWithoutLookup allows a request that a bypass rule exempts from the check.
+func (c *checker) allowWithoutLookup(w http.ResponseWriter, metadata requestMetadata, source lookupSource, policy requestPolicy, started time.Time) {
+	score, reports := 0, 0
+	duration := time.Since(started)
+	setDecisionHeaders(w, "allowed", source, score, reports)
+	c.metrics.recordDecision("allowed", source, &score, duration)
+	c.logDecision(levelInfo, metadata, "allowed", source, score, reports, policy.threshold, http.StatusOK, duration)
+	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("OK"))
 }
 

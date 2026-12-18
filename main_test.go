@@ -347,6 +347,62 @@ func TestCheckerReportsCIDRBypass(t *testing.T) {
 	}
 }
 
+func TestCheckerSkipsListedHosts(t *testing.T) {
+	cache := &fakeCache{
+		values: map[string]string{
+			"abuseipdb:203.0.113.50": `{"data":{"abuseConfidenceScore":100,"totalReports":50}}`,
+		},
+	}
+	handler := &checker{
+		threshold: 25,
+		cacheTTL:  time.Hour,
+		skipHosts: map[string]struct{}{"example.com": {}},
+		cache:     cache,
+		query: func(context.Context, string, string, int) (abuseResp, error) {
+			t.Fatal("query called")
+			return abuseResp{}, nil
+		},
+		logger: newLoggerWithWriter(levelError, logFormatText, io.Discard),
+	}
+	for host, want := range map[string]int{
+		"Example.COM":      http.StatusOK,
+		"example.com:443":  http.StatusOK,
+		"example.com.":     http.StatusOK,
+		"www.example.com":  http.StatusForbidden,
+		"example.com.evil": http.StatusForbidden,
+		"":                 http.StatusForbidden,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://auth/check", nil)
+		req.Header.Set("X-Real-IP", "203.0.113.50")
+		if host != "" {
+			req.Header.Set("X-Forwarded-Host", host)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		if recorder.Code != want {
+			t.Errorf("host %q: status = %d, want %d", host, recorder.Code, want)
+		}
+		if want == http.StatusOK {
+			if got := recorder.Header().Get(headerAbuseSource); got != "host" {
+				t.Errorf("host %q: %s = %q, want host", host, headerAbuseSource, got)
+			}
+		}
+	}
+}
+
+func TestMustParseHosts(t *testing.T) {
+	t.Setenv("SKIP_HOSTS", " Example.com, www.example.com. ,,")
+	got := mustParseHosts("SKIP_HOSTS")
+	if len(got) != 2 {
+		t.Fatalf("hosts = %v, want 2 entries", got)
+	}
+	for _, host := range []string{"example.com", "www.example.com"} {
+		if _, ok := got[host]; !ok {
+			t.Errorf("missing %q in %v", host, got)
+		}
+	}
+}
+
 func TestMetricsExposeDecisionAndCacheSource(t *testing.T) {
 	metrics := newServiceMetrics()
 	cache := &fakeCache{
@@ -528,6 +584,8 @@ func TestInvalidSettingsExit(t *testing.T) {
 			intInRange(name, 25, 0, 101)
 		case "ABUSEIPDB_MAX_CONCURRENT":
 			intInRange(name, 4, 1, 64)
+		case "SKIP_HOSTS":
+			mustParseHosts(name)
 		default:
 			positiveSeconds(name, time.Second)
 		}
@@ -538,6 +596,7 @@ func TestInvalidSettingsExit(t *testing.T) {
 		"ABUSE_SCORE_THRESHOLD":     "75%",
 		"ABUSEIPDB_MAX_CONCURRENT":  "0",
 		"ABUSEIPDB_TIMEOUT_SECONDS": "-1",
+		"SKIP_HOSTS":                "*.example.com",
 	} {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestInvalidSettingsExit$")
 		cmd.Env = append(os.Environ(), "GOIPABUSE_SETTING_UNDER_TEST="+name, name+"="+value)
